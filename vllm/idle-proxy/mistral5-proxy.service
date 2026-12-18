@@ -1,0 +1,14 @@
+[Unit]
+Description=mistral5 idle-offload proxy (public :8090 -> vLLM 127.0.0.1:8091; sleeps vLLM to RAM after 3 min idle)
+After=network-online.target mistral5.service
+Wants=mistral5.service
+
+[Service]
+EnvironmentFile=/opt/mistral5/env
+Environment=IDLE_SECONDS=180 SLEEP_LEVEL=1 PROXY_PORT=8090 PROXY_UPSTREAM=http://127.0.0.1:8091
+ExecStart=/opt/mistral5-venv/bin/python -I /opt/mistral5/idle_proxy.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

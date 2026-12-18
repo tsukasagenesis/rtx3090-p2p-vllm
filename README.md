@@ -128,13 +128,73 @@ Without the flash, the software changes alone still help, mostly at high concurr
 
 The GPU is 95% busy, so launch gaps are not the problem. Remaining shares: all-reduce about 21%, gated-delta layers about 12%, MoE experts and the other quantized layers about 8% each. Decode uses only about 25% of memory bandwidth, so it is latency-bound. See [`results/profile.txt`](results/profile.txt).
 
+## 7. Long context, images, idle sleep
+
+The model supports 1,048,576 tokens. With TP=4 every GPU keeps a full copy of each request's KV cache, so the default setup fits only about 380k tokens in total, and `max_model_len` was 32,768.
+
+### Decode context parallel (DCP=4)
+
+`--decode-context-parallel-size 4` splits the KV cache of each request across the 4 GPUs, so a 1M-token request needs only about 1.5 GiB of KV cache per GPU. The sparse-MQA backend of this model supports it. What still had to be freed:
+
+- **Don't lower `--gpu-memory-utilization`.** This fork already defaults to 1.0, and 0.95 left less room for the KV cache.
+- **Smaller work buffers:** `--max-num-seqs 2`, CUDA graph sizes `4,8` and `--max-num-batched-tokens 2048`. Several prefill buffers grow with `max_model_len`.
+- **Exact 1M only without images:** 1M fits only with `--language-model-only`, which disables the vision encoder.
+
+| Setup ([`vllm/long-context/`](vllm/long-context)) | Context | Images | Single stream | 2 concurrent |
+| --- | --- | --- | --- | --- |
+| Default (section 6) | 32,768 | yes | 185 tok/s | (16 concurrent: 875 tok/s) |
+| `tuning-1M.env` | 1,048,576 | no | 162 tok/s | 249 tok/s |
+| `tuning-736k-vision-sleep.env` | 753,664 | yes | 156 tok/s | 249 tok/s |
+
+With images enabled, the highest context that fits is about 768k. Sleep mode (below) costs a little more, hence 736k.
+
+**Needle test** ([`vllm/bench/needle.py`](vllm/bench/needle.py)): a code hidden in random filler text. All runs found it.
+
+| Prompt | Position | Time to answer |
+| --- | --- | --- |
+| 128k tokens | 37% | 29 s |
+| 512k tokens | 71% | 197 s |
+| 1.03M tokens | 50% | 651 s |
+
+Reading slows from about 4,400 to 1,600 tokens/s as the context grows, because the attention indexer scores every earlier token.
+
+**Prefix caching works** with DCP and with the hybrid layers, which makes long chats usable ([`vllm/bench/prefix_test.py`](vllm/bench/prefix_test.py)). Resending a 115k-token prompt, or adding a chat turn to it, takes 0.48 s instead of 25 s, with 115,200 of 115,223 tokens read from the cache. vLLM's periodic log line "Prefix cache hit rate: 0.0%" is misleading: it covers only recent requests, and prompts shorter than one cache block never hit.
+
+**Prefill chunk size doesn't matter:** 4,096 instead of 2,048 gave −2% at 115k tokens and no change at 18k, and it lowers the maximum context to 688k. Prefill is compute-bound. The first long prompt after a start or a wake-up costs about 2.6 s extra (warm-up).
+
+### Idle sleep: weights to RAM after 3 minutes
+
+vLLM's sleep mode (`--enable-sleep-mode`, endpoints `/sleep` and `/wake_up` with `VLLM_SERVER_DEV_MODE=1`) copies the weights to pinned host RAM and frees the GPUs. vLLM doesn't wake itself up, and a request sent to a sleeping engine just waits. A small proxy ([`vllm/idle-proxy/`](vllm/idle-proxy)) handles both:
+
+- **Ports:** vLLM listens on `127.0.0.1:8091`, and the proxy serves the public port 8090.
+- **Sleep:** after 180 s without inference requests, the proxy calls `/sleep?level=1`. That takes 1.6 s. GPU memory drops from 19.7 GB to 1 GB per card, and the 4 shards use about 66 GB of host RAM.
+- **Wake:** an authenticated `/v1/*` request wakes the engine first, in 1.8 s, then is forwarded. Streaming works.
+- **Passive requests:** `/health` and `GET /v1/models` are answered without waking the engine and don't count as activity, so a monitor can poll them.
+- **Security:** only an allowlist of API paths is forwarded. `/sleep`, `/wake_up`, `/collective_rpc` and the other dev endpoints return 404 on the public port.
+- **Trap:** a client that polls a real inference endpoint more often than the idle limit keeps the model awake forever.
+
+### Responses API fix
+
+With the Mistral tokenizer, `/v1/responses` rejected structured input with `'input_text' is not a valid ChunkTypes`, and LiteLLM sends structured input. [`vllm/patches/responses-input-text.patch`](vllm/patches/responses-input-text.patch) maps `input_text`/`output_text` to `text` and `input_image` to `image_url` before the chat template. All of these now work: text parts, multi-turn conversations, and images.
+
+### KV offload to host RAM (researched, not built)
+
+[HiSparse](https://arxiv.org/html/2608.07009) keeps a request's full KV history in host RAM and only a hot buffer of recently selected tokens on the GPU. It fetches missing top-k rows with zero-copy reads during decode. It is the right technique for indexer-based sparse attention, but in this vLLM:
+
+- it supports only the MLA sparse backends;
+- upstream it refuses DCP.
+
+At 1M tokens under DCP=4 the main KV cache is only about 1 GB per GPU, so porting it (a new resolve/gather kernel, plus DCP support) would gain about 30% more context with images. Not worth it for now.
+
 ## Repository layout
 
 ```
 host/          P2P guard, safety config, verification and latency scripts
 driver/        dkms.conf for the aikitoria P2P branch
-vllm/patches/  sm86 (Ampere) port, PCIe-P2P custom all-reduce, MTP draft argmax/vocab
-vllm/bench/    benchmark and sweep scripts (written for a Proxmox LXC setup; adapt paths)
+vllm/patches/  sm86 (Ampere) port, PCIe-P2P custom all-reduce, MTP draft argmax/vocab, Responses input_text fix
+vllm/long-context/  tuning.env files for 1M (text only) and 736k (images + sleep mode)
+vllm/idle-proxy/    proxy that puts vLLM to sleep when idle and wakes it on demand, plus its systemd unit
+vllm/bench/    benchmark, sweep, needle, prefix-cache and image tests (written for a Proxmox LXC setup; adapt paths)
 vllm/analysis/ NCCL microbenchmarks, FP8 decode tests, profile analysis
 results/       raw sweep outputs and the profile summary
 ```

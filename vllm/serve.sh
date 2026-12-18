@@ -20,7 +20,7 @@ LOCAL_ARGMAX="${LOCAL_ARGMAX:-1}"; export VLLM_ML5_DRAFT_VOCAB="${VLLM_ML5_DRAFT
 SPEC_ARGS=(); [ "$MTP" != "0" ] && SPEC_ARGS=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP${SPEC_EXTRA:-}}")
 echo "serve.sh: MTP=$MTP MAXLEN=$MAXLEN SEQS=$SEQS CAPTURE=$CAPTURE EXTRA=${EXTRA_ARGS:-}"
 exec vllm serve "$M" --served-model-name mistral-5-nano \
-  --host :: --port 8090 --api-key "$VLLM_API_KEY" \
+  --host "${VLLM_HOST:-::}" --port "${VLLM_PORT:-8090}" --api-key "$VLLM_API_KEY" \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
   --tensor-parallel-size 4 \

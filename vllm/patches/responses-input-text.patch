@@ -1,0 +1,47 @@
+--- a/vllm/tokenizers/mistral.py
++++ b/vllm/tokenizers/mistral.py
+@@ -116,6 +116,35 @@
+                 request.messages[i]["tool_call_id"] = tool_call_id
+ 
+ 
++def _responses_parts_to_chat(messages):
++    """Map OpenAI Responses-API content parts (input_text, output_text, input_image) that
++    the Responses endpoint passes through to their Chat Completions equivalents, which
++    mistral_common understands. Other parts are left unchanged."""
++    out = []
++    for msg in messages:
++        content = msg.get("content") if isinstance(msg, dict) else None
++        if not isinstance(content, list) or not any(
++            isinstance(p, dict) and p.get("type") in ("input_text", "output_text", "input_image")
++            for p in content
++        ):
++            out.append(msg)
++            continue
++        parts = []
++        for p in content:
++            t = p.get("type") if isinstance(p, dict) else None
++            if t in ("input_text", "output_text"):
++                parts.append({"type": "text", "text": p.get("text", "")})
++            elif t == "input_image":
++                url = p.get("image_url")
++                if isinstance(url, dict):
++                    url = url.get("url")
++                parts.append({"type": "image_url", "image_url": {"url": url}})
++            else:
++                parts.append(p)
++        out.append({**msg, "content": parts})
++    return out
++
++
+ def _image_pil_parts_to_urls(
+     messages: list["ChatCompletionMessageParam"],
+ ) -> list["ChatCompletionMessageParam"]:
+@@ -428,7 +457,7 @@
+         # Remaining kwargs (e.g. reasoning_effort, response_format) reach
+         # ChatCompletionRequest.from_openai, which drops unknown fields.
+         return self.transformers_tokenizer.apply_chat_template(
+-            conversation=_image_pil_parts_to_urls(messages),
++            conversation=_image_pil_parts_to_urls(_responses_parts_to_chat(messages)),
+             tools=tools,
+             continue_final_message=continue_final_message,
+             tokenize=tokenize,
