@@ -1,0 +1,3 @@
+#!/bin/bash
+# Usage: vllm_tps.sh LABEL — decode tokens/s for one long request against mistral5 on :8090 (runs inside CT 100)
+pct exec 100 -- bash -c 'set -a; . /opt/mistral5/env; for i in 1 2 3; do s=$(date +%s.%N); r=$(curl -s -m 300 http://127.0.0.1:8090/v1/chat/completions -H "Authorization: Bearer $VLLM_API_KEY" -H "Content-Type: application/json" -d "{\"model\":\"mistral-5-nano\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a detailed 600-word essay about the history of the printing press.\"}],\"max_tokens\":800,\"temperature\":0}"); e=$(date +%s.%N); echo "$r" | python3 -c "import json,sys;d=json.load(sys.stdin);n=d[\"usage\"][\"completion_tokens\"];print(n, \"tokens\", round(n/($e-$s),1), \"tok/s\")"; done' | sed "s/^/$1: /"

@@ -1,0 +1,5 @@
+*.rom
+*.run
+*.pt
+*.json.gz
+__pycache__/

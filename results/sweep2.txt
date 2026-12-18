@@ -1,0 +1,5 @@
+base: single [decode 169.3 decode 169.4 bb3e0a16 ] conc [N=4 aggregate=422.3 N=8 aggregate=576.9 N=16 aggregate=590.9 ] acc=2.07 pos=0.611, 0.318, 0.144,   {}
+local_argmax: single [decode 171.5 decode 171.2 bb3e0a16 ] conc [N=4 aggregate=438.7 N=8 aggregate=618.9 N=16 aggregate=579.4 ] acc=1.97 pos=0.566, 0.282, 0.125,   {Using local argmax reduction}
+dv_id32k: single [decode 175.4 decode 175.1 bb3e0a16 ] conc [N=4 aggregate=433.1 N=8 aggregate=631.7 N=16 aggregate=597.2 ] acc=1.92 pos=0.556, 0.260, 0.099,   {Using local argmax reduction}
+dv_id64k: single [decode 184.7 decode 184.1 bb3e0a16 ] conc [N=4 aggregate=439.9 N=8 aggregate=630.3 N=16 aggregate=647.5 ] acc=2.02 pos=0.595, 0.302, 0.122,   {Using local argmax reduction}
+DONE

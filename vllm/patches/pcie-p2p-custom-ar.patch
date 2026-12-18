@@ -1,0 +1,27 @@
+diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
+index 63c98e9..0c5355a 100644
+--- a/vllm/platforms/cuda.py
++++ b/vllm/platforms/cuda.py
+@@ -886,6 +886,22 @@ class NvmlCudaPlatform(CudaPlatformBase):
+     def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+         """Query if the set of gpus are fully connected by nvlink (1 hop)."""
+         handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids]
++        # Local opt-in (2026-12-18): PCIe P2P via the aikitoria driver with 32 GB
++        # ReBAR. Accept PCIe P2P as "fully connected" only if NVML reports P2P read
++        # and write OK between every pair; otherwise fall through to the NVLink check.
++        if os.environ.get("VLLM_PCIE_P2P_FULLY_CONNECTED") == "1":
++            caps = (0, 1)  # NVML READ, WRITE (bundled pynvml defines READ as the tuple (0,))
++            try:
++                if all(
++                    pynvml.nvmlDeviceGetP2PStatus(a, b, c) == pynvml.NVML_P2P_STATUS_OK
++                    for i, a in enumerate(handles)
++                    for j, b in enumerate(handles)
++                    if i != j
++                    for c in caps
++                ):
++                    return True
++            except Exception:  # never block startup; fall back to NVLink check
++                pass
+         for i, handle in enumerate(handles):
+             for j, peer_handle in enumerate(handles):
+                 if i < j:

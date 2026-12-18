@@ -1,0 +1,75 @@
+# Mistral 5 Nano (95B-A7B, MXFP4) on 4x RTX 3090 -- tuning results
+# Box: 4x3090 PCIe (GPU0 x8, others x16; link idles at gen1), EPYC 7443P, P2P = CNS ("chipset not supported")
+# on every pair as of 2026-12-17 22:00 (before the host driver change). NCCL 2.30.7, torch 2.14.0+cu130.
+# Tools: bench.py (single stream, 512 tok, temp 0, ignore_eos), bench_conc.py N (N parallel 512-tok
+#        completions; aggregate = total tokens / wall), launch.sh/stop.sh (experiment servers),
+#        /opt/mistral5/analysis/nccl_ar.py + nccl_sweep.sh (all-reduce microbench).
+# STATUS: interrupted at 22:01 because the user is replacing the NVIDIA driver (P2P). No config change
+#         applied yet; tuning.env not created; serve.sh unchanged.
+
+## 1. Serving measurements (before the driver change)
+config                                              | single tok/s | TTFT   | N=4 agg (per-req) | N=8 agg (per-req) | KV tokens
+----------------------------------------------------+--------------+--------+-------------------+-------------------+----------
+BASELINE MTP3 MAXLEN32768 SEQS8 CAPTURE4,8,16,32    | 148.1        | 64 ms  | 356.2 (98.3)      | 467.1 (65.5)      | 470,189
+  (same, bench_conc N=1 incl. TTFT+HTTP)            | 137.6        |        |                   |                   |
+MTP0 + CUDA graphs (from the earlier port session)  | 115.5        |        | -                 | -                 | -
+eager (earlier port session)                        | 12           |        | -                 | -                 | -
+MTP3 acceptance length 2.04-2.22, per-position ~0.60-0.65 / 0.30-0.39 / 0.14-0.18
+
+## 2. NCCL all-reduce latency, bf16 [T,3072], vLLM PyNccl, us per all-reduce (eager / inside CUDA graph)
+# transport today = SHM through host memory ("via SHM/direct"); vLLM custom AR is disabled (needs P2P,
+# and for >2 GPUs also NVLink); FlashInfer AR is not supported at W=4; SymmMem needs sm90+.
+W=4 variant                        T=1     T=4     T=16    T=32    T=128
+default                            20/19   26/25   53/52   96/94   196/196
+NCCL_P2P_LEVEL=NVL (serve.sh)      20/19   25/25   44/43   81/80   212/211   <- current, best or tied up to T=32
+PROTO=LL                           20/19   26/25   47/45   83/81   314/330
+PROTO=LL128                        31/30   48/47   62/54   86/85   292/292
+PROTO=Simple                       51/50   56/55   63/61   77/77   186/186
+ALGO=Ring                          20/19   25/24   49/48   89/87   194/193
+ALGO=Tree                          22/21   32/31   85/82   129/127 382/381
+Ring+LL                            20/19   26/25   48/47   88/87   334/334
+Tree+LL                            21/21   31/30   68/66   116/113 397/397
+P2P_DISABLE=1                      21/19   26/25   47/46   84/83   190/187
+SHM_DISABLE=1                      160/159 213/214 520/518 588/587 1117/1114  (falls back to sockets: 8x worse)
+P2P_DISABLE+SHM_DISABLE            153/153 295/296 493/491 565/567 1083/1075
+MAX_NCHANNELS=1                    20/19   26/25   57/56   107/102 212/213
+MAX_NCHANNELS=2                    21/19   26/25   44/44   80/78   201/200
+MIN=MAX_NCHANNELS=4                21/20   26/25   52/51   96/94   208/207
+NTHREADS=64                        20/19   33/32   104/101 187/187 226/225
+BUFFSIZE=1M                        20/20   26/25   49/48   85/83   194/192
+SHM_USE_CUDA_MEMCPY=1              20/20   26/25   50/49   91/90   192/190
+LL+1ch                             20/19   26/25   55/54   99/100  371/370
+LL+2ch                             20/20   26/25   50/49   91/91   348/348
+P2P_LEVEL=SYS (force P2P)          20/19   26/25   50/48   91/89   189/190   (no effect: P2P was unavailable)
+
+W=2 (GPU0,1) variant               T=1     T=4     T=16    T=32    T=128
+default                            12/11   17/16   38/37   59/58   140/137
+NCCL_P2P_LEVEL=NVL                 12/11   16/15   35/34   54/53   130/130
+PROTO=LL                           12/11   16/15   33/32   58/57   207/207
+PROTO=LL128                        26/26   29/28   43/42   68/68   193/192
+PROTO=Simple                       28/27   32/31   41/40   52/50   137/138
+ALGO=Ring                          26/26   32/31   43/42   55/54   127/127
+ALGO=Tree                          28/27   30/29   44/43   68/66   196/196
+Ring+LL                            12/11   16/15   33/32   59/58   212/208
+Tree+LL                            15/14   21/20   51/49   88/86   318/317
+P2P_DISABLE=1                      12/11   16/15   35/35   59/58   141/138
+SHM_DISABLE=1                      50/51   104/103 182/184 245/251 516/518
+P2P_DISABLE+SHM_DISABLE            62/64   132/135 238/233 313/314 649/655
+MAX_NCHANNELS=1                    27/26   32/31   44/43   61/55   139/138
+MAX_NCHANNELS=2                    26/25   31/31   41/40   56/55   136/135
+MIN=MAX_NCHANNELS=4                26/25   32/31   42/39   56/55   143/143
+NTHREADS=64                        13/12   24/23   78/74   63/58   170/169
+BUFFSIZE=1M                        12/11   17/16   37/36   53/51   132/132
+SHM_USE_CUDA_MEMCPY=1              12/11   16/16   36/35   57/56   133/132
+LL+1ch                             12/11   17/16   44/43   79/74   284/283
+LL+2ch                             12/11   17/16   35/35   63/60   221/220
+P2P_LEVEL=SYS (force P2P)          12/11   16/15   33/32   54/51   130/129   (no effect: P2P was unavailable)
+Conclusion (pre-P2P): no NCCL env knob beats the current NCCL_P2P_LEVEL=NVL for decode-sized messages.
+Going from W=4 to W=2 cuts all-reduce latency by ~40% (19->11 us at T=1, 25->15 us at T=4).
+
+## 3. Not yet measured (pending, resume after the P2P driver change)
+- decode-step torch profile (launch was interrupted)
+- P2P re-measure: nccl_sweep.sh 4 / 2 with NCCL_P2P_LEVEL unset or SYS (NVL would keep NCCL off PCIe P2P!),
+  plus VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 (FlashInfer 0.7.6 has PcieIpcAllReduceWorkspace, W=2/4/8, needs P2P)
+- layouts: TP2+PP2, DP2xTP2, TP4+EP
+- MTP 1/2/3, capture sizes, cudagraph_mode, async scheduling, prefix-cache TTFT, max-model-len 65K-262K

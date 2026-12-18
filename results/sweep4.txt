@@ -1,0 +1,4 @@
+combo: single [decode 184.8 decode 184.3 bb3e0a16 ] multi [fr=151.0 code=177.0 chat=151.7 md5=b314ea55] conc [N=4 aggregate=445.6 N=8 aggregate=636.7 N=16 aggregate=871.7 ] acc=1.99 pos=0.586, 0.287, 0.116,   {Using local argmax reduction}
+combo_2stage: single [decode 180.5 decode 180.4 bb3e0a16 ] multi [fr=147.4 code=172.7 chat=148.3 md5=b314ea55] conc [N=4 aggregate=458.4 N=8 aggregate=654.5 N=16 aggregate=989.0 ] acc=1.91 pos=0.555, 0.255, 0.100,   {Using local argmax reduction}
+combo_rep: single [decode 185.1 decode 184.5 bb3e0a16 ] multi [fr=150.8 code=176.9 chat=151.6 md5=b314ea55] conc [N=4 aggregate=428.6 N=8 aggregate=666.8 N=16 aggregate=878.8 ] acc=2.02 pos=0.595, 0.299, 0.121,   {Using local argmax reduction}
+DONE

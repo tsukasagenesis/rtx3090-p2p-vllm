@@ -1,0 +1,6 @@
+base: single [decode 169.1 decode 168.7 bb3e0a16 ] multi [fr=143.0 code=159.9 chat=145.4 md5=315f6e9a] conc [N=4 aggregate=421.0 N=8 aggregate=598.6 N=16 aggregate=586.4 ] acc=2.08 pos=0.611, 0.320, 0.148,   {}
+local_argmax: single [decode 171.6 decode 171.2 bb3e0a16 ] multi [fr=144.7 code=162.4 chat=147.9 md5=315f6e9a] conc [N=4 aggregate=437.1 N=8 aggregate=619.2 N=16 aggregate=622.3 ] acc=2.04 pos=0.609, 0.300, 0.130,   {Using local argmax reduction}
+dv64k: single [decode 184.7 decode 184.3 bb3e0a16 ] multi [fr=152.7 code=166.4 chat=153.7 md5=315f6e9a] conc [N=4 aggregate=439.1 N=8 aggregate=605.2 N=16 aggregate=629.1 ] acc=2.05 pos=0.601, 0.309, 0.136,   {Using local argmax reduction}
+dv96k: single [decode 184.9 decode 184.7 bb3e0a16 ] multi [fr=153.4 code=168.7 chat=152.5 md5=315f6e9a] conc [N=4 aggregate=440.4 N=8 aggregate=667.0 N=16 aggregate=645.6 ] acc=2.06 pos=0.611, 0.311, 0.137,   {Using local argmax reduction}
+dv128k: single [decode 182.2 decode 181.8 bb3e0a16 ] multi [fr=152.1 code=166.4 chat=151.5 md5=315f6e9a] conc [N=4 aggregate=441.5 N=8 aggregate=643.8 N=16 aggregate=645.5 ] acc=2.14 pos=0.633, 0.344, 0.162,   {Using local argmax reduction}
+DONE

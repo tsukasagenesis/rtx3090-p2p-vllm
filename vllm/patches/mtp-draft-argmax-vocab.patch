@@ -1,0 +1,94 @@
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+index 526b95a..89acc9b 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -399,6 +399,76 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
++    # --- Local additions (2026-12-18) -------------------------------------------
++    # get_top_tokens enables speculative_config.use_local_argmax_reduction: each TP rank
++    # sends only its (max value, token id) instead of all-gathering full draft logits.
++    # Optional VLLM_ML5_DRAFT_VOCAB=K (+ VLLM_ML5_DRAFT_VOCAB_FILE, a torch-saved 1-D id
++    # tensor ordered by preference; default: ids 0..K-1) restricts DRAFT token choice to K
++    # ids, each rank holding K/tp rows. Verification keeps the full vocabulary, so output
++    # is unchanged; only draft acceptance can change.
++    def get_top_tokens(
++        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
++    ) -> torch.Tensor:
++        sub = getattr(self, "_draft_vocab_w", None)
++        if sub is None:
++            return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
++        from vllm.distributed import (
++            get_tensor_model_parallel_world_size,
++            tensor_model_parallel_all_gather,
++        )
++
++        logits = torch.mm(hidden_states.to(sub.dtype), sub.t())
++        vals, idx = logits.max(dim=-1)
++        gids = self._draft_vocab_ids_local[idx]
++        tp = get_tensor_model_parallel_world_size()
++        if tp == 1:
++            return gids
++        pair = torch.stack([vals.float(), gids.float()], dim=-1)
++        g = tensor_model_parallel_all_gather(pair, dim=-1)
++        g = g.view(hidden_states.shape[0], tp, 2)
++        best = g[:, :, 0].argmax(dim=-1, keepdim=True)
++        return g[:, :, 1].gather(dim=-1, index=best).squeeze(-1).to(torch.int64)
++
++    def prepare_draft_vocab(self) -> None:
++        import os
++
++        from vllm.distributed import (
++            get_tensor_model_parallel_rank,
++            get_tensor_model_parallel_world_size,
++            get_tp_group,
++        )
++        from vllm.logger import init_logger
++
++        log = init_logger(__name__)
++        k = int(os.environ.get("VLLM_ML5_DRAFT_VOCAB", "0"))
++        if k <= 0:
++            return
++        w = self.lm_head.weight
++        if w.dtype not in (torch.bfloat16, torch.float16):
++            log.warning("draft vocab: lm_head dtype %s unsupported; disabled", w.dtype)
++            return
++        tp = get_tensor_model_parallel_world_size()
++        rank = get_tensor_model_parallel_rank()
++        f = os.environ.get("VLLM_ML5_DRAFT_VOCAB_FILE")
++        ids = torch.load(f).flatten().to(torch.int64) if f else torch.arange(k)
++        k = min(k, ids.numel()) // tp * tp
++        ids = ids[:k]
++        si = self.lm_head.shard_indices
++        start, end = si.org_vocab_start_index, si.org_vocab_end_index
++        buf = torch.zeros(k, w.shape[1], dtype=w.dtype, device=w.device)
++        own = (ids >= start) & (ids < end)
++        if bool(own.any()):
++            buf[own.to(w.device)] = w[(ids[own] - start).to(w.device)]
++        torch.distributed.all_reduce(buf, group=get_tp_group().device_group)
++        kp = k // tp
++        self._draft_vocab_w = buf[rank * kp : (rank + 1) * kp].contiguous()
++        self._draft_vocab_ids_local = ids[rank * kp : (rank + 1) * kp].to(w.device)
++        del buf
++        log.info(
++            "draft vocab: drafting over %d ids (%d per rank, source %s)",
++            k, kp, f or "ids 0..K-1",
++        )
++
+     def is_checkpoint_tensor_used(self, name: str) -> bool:
+         return name.startswith("mtp_")
+ 
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
+index 7c2272d..39c88bf 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -307,6 +307,8 @@ class DraftModelSpeculator(BaseSpeculator):
+ 
+         self.model = self.load_draft_model(target_model, target_attn_layer_names)
+         self._validate_local_argmax_reduction()
++        if hasattr(self.model, "prepare_draft_vocab"):  # local (2026-12-18)
++            self.model.prepare_draft_vocab()
+         if self.use_draft_logits:
+             self._init_draft_logits(target_model)
+ 

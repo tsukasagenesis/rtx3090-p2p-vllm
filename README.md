@@ -1,0 +1,133 @@
+# 4× RTX 3090: GPU P2P over PCIe + vLLM tuning for a 95B-A7B MoE
+
+How we got working **GPU peer-to-peer (P2P) on four GeForce RTX 3090s without NVLink**, how to avoid the host crash we hit on the way, and how we tuned vLLM tensor-parallel inference on top. The result is **148 → 185 tok/s** single stream and **586 → 875 tok/s** at 16 concurrent requests, with unchanged greedy output.
+
+> ⚠️ **Read the warnings before copying anything.** This involves an unofficial kernel driver and reflashing GPU firmware. A mistake can crash the host, corrupt memory or brick a card. Everything here worked on *our* hardware; it is shared as a record, not as a guarantee.
+
+## Hardware and software
+
+| | |
+| --- | --- |
+| GPUs | 4× PNY GeForce RTX 3090 24 GB (`10DE:2204`, subsystem `196E:136C`) |
+| Board | ASRock Rack ROMED8-2T, AMD EPYC 7443P, single NUMA node |
+| PCIe | Gen4; GPU0 at x8 (shared slot), GPU1–3 at x16 |
+| Host | Proxmox VE, kernel 7.0.14-pve, `iommu=pt`; GPUs used from LXC containers |
+| Driver | [aikitoria/open-gpu-kernel-modules](https://github.com/aikitoria/open-gpu-kernel-modules) branch `595.71.05-p2p` (commit 860df94), plus NVIDIA 595.71.05 userspace |
+| Model | Mistral 5 Nano (95B total / 7B active, MXFP4), Mistral's vLLM fork + an sm86 (Ampere) port, TP=4, MTP=3 |
+
+## 1. The crash: why P2P needs Resizable BAR on GA102
+
+The P2P fork enables P2P on GeForce cards by forcing the **BAR1** P2P path. That path needs each card's BAR1 to cover all of its VRAM (32 GB BAR1 for a 24 GB card). Our cards shipped with a vBIOS **without Resizable BAR**, so BAR1 was 256 MB. The driver then fell back to the **mailbox** P2P path. That path is unsupported on GA102 GeForce, and it computed an invalid mailbox address.
+
+Running a P2P copy test made the GPU DMA into host RAM. The kernel then logged NVRM assertions (`kern_bus.c:298`, `kern_bus_gm200.c:89`), then `list_add corruption`, a cascade of oopses, and a reset.
+
+**Lesson:** never enable P2P with this driver unless `lspci -vv` shows `BAR 1: current size: 32GB` on **every** card.
+
+## 2. Safety guard (install this first)
+
+[`host/nvidia-p2p-guard`](host/nvidia-p2p-guard) + [`host/nvidia-p2p-guard.conf`](host/nvidia-p2p-guard.conf) (goes in `/etc/modprobe.d/`) route every load of the `nvidia` module through a check:
+
+- If every NVIDIA GPU advertises a 32 GB BAR1, the driver loads normally and P2P is enabled.
+- Otherwise it loads with `NVreg_RegistryDwords="ForceP2P=0"` (P2P disabled; `nvidia-smi topo -p2p r` shows `DR`) and logs to the journal under the tag `nvidia-p2p-guard`.
+
+This protects you after a card swap or a vBIOS restore. [`host/nvidia-p2p-safety.conf`](host/nvidia-p2p-safety.conf) is the unconditional version we used while the cards still lacked ReBAR.
+
+## 3. Driver build
+
+[`driver/dkms.conf`](driver/dkms.conf) builds all five modules from the fork's source tree. Copy the source tree to `/usr/src/nvidia-595.71.05/` and remove its `install.sh`, then run `dkms install`. Install the matching NVIDIA userspace with `--no-kernel-modules`; get the `.run` from NVIDIA, it is not redistributed here.
+
+Notes:
+- The 580.x P2P branch does not build on kernel 7.0 (`in_irq`, `vm_flags` API changes); 595.71.05-p2p and 610.57.04-p2p-v3 both do.
+- In LXC containers, the `nvidia-uvm` device major is assigned dynamically. It moved from 510 to 511 on one reload for us, so allow both majors in the container's cgroup or re-check after a reload.
+
+## 4. Resizable BAR via vBIOS update
+
+Our cards came in two board revisions: P5389-0R1 (vBIOS 94.02.42.80.42) and P4932-8R1 (94.02.26.48.8F). Neither vBIOS offered ReBAR, and the motherboard BIOS needed no change.
+
+We flashed **PNY's own ReBAR vBIOS 94.02.42.80.1E** (built for board P5382-0R1) to all four cards with `nvflash` 5.867 (Linux). Get the ROM and nvflash from PNY and NVIDIA or TechPowerUp; neither is redistributed here. Procedure:
+
+1. Back up every card first: `nvflash --index=N --save backup-N.rom`. The NVIDIA driver must be unloaded, and anything that polls `nvidia-smi` will silently reload it.
+2. Flash **one card**: `nvflash --index=N <rom>`. Do a dry run answering `n` first. Then cold boot and check `lspci -vv` for `BAR 1: current size: 32GB` and a supported list up to 32 GB.
+3. Flash the rest the same way, one board revision at a time.
+
+nvflash accepted the image as a match on both board revisions (same PCI and subsystem IDs), without any override flag. Reading the flash back after each flash differed from the image only in nvflash's update record and the InfoROM areas.
+
+> ⚠️ The ROM's board ID (P5382) differs from both of our boards. It worked on ours; that does not make it safe for yours. Keep the backups somewhere off the machine.
+
+## 5. Verify P2P
+
+| Script | What it does |
+| --- | --- |
+| [`host/p2p_tiny.py`](host/p2p_tiny.py) | 4 KB copy between GPU0 and GPU1; run this first and check `dmesg` |
+| [`host/p2p_verify.py`](host/p2p_verify.py) | 256 MiB random copies between all 12 pairs, checks the data and measures bandwidth |
+| [`host/nccl_ar.py`](host/nccl_ar.py) | NCCL all-reduce bandwidth with and without P2P (`torchrun --nproc-per-node 4`) |
+| [`host/p2p_lat.py`](host/p2p_lat.py) | small-copy latency, same GPU vs peer |
+| [`host/post-switch-check.sh`](host/post-switch-check.sh) | driver, P2P matrix, BAR1 and vBIOS per card (written for our Proxmox setup; adapt the paths and container IDs) |
+
+Results:
+
+| | P2P off | P2P on |
+| --- | --- | --- |
+| Copy between x16 cards | 11.3 GB/s | **26.3 GB/s** (PCIe 4.0 x16 is saturated) |
+| Copy involving the x8 card | 7.7 GB/s | 13.2 GB/s |
+| NCCL all-reduce 256 MiB | 63 ms | 31 ms |
+| NCCL all-reduce bf16 [1, 3072] (in CUDA graph) | 20 µs | 12 µs |
+
+## 6. vLLM tuning (TP=4, MTP=3)
+
+All measurements are greedy (`temperature=0`, `ignore_eos`); output hashes were compared for every change. Scripts are in [`vllm/bench/`](vllm/bench) and [`vllm/analysis/`](vllm/analysis); raw results are in [`results/`](results).
+
+### Kept
+
+1. **`NCCL_P2P_LEVEL=SYS`**: lets NCCL use PCIe P2P. A previous `NVL` setting silently forbade it.
+2. **vLLM custom all-reduce over PCIe P2P** ([`vllm/patches/pcie-p2p-custom-ar.patch`](vllm/patches/pcie-p2p-custom-ar.patch), enabled by `VLLM_PCIE_P2P_FULLY_CONNECTED=1`).
+   - vLLM refuses custom all-reduce on more than 2 GPUs without NVLink.
+   - The patch accepts PCIe P2P as "fully connected" only if NVML reports P2P read and write OK for every pair, so it falls back to NCCL by itself if P2P is off.
+   - Gain: +6% single stream, +28% at 4 concurrent requests, output identical.
+   - Gotcha: vLLM's bundled `pynvml` defines `NVML_P2P_CAPS_INDEX_READ` as the tuple `(0,)` (a stray comma), so the patch uses raw values.
+3. **Reduced draft vocabulary + local argmax for MTP drafts** ([`vllm/patches/mtp-draft-argmax-vocab.patch`](vllm/patches/mtp-draft-argmax-vocab.patch)).
+   - A profile showed the output layer (vocabulary 262,144; 402 MB per GPU) running 4 times per step: once to verify and once per MTP draft. It was already at memory-bandwidth roofline, about 17% of GPU time.
+   - With `VLLM_ML5_DRAFT_VOCAB=98304` the drafts choose only among the first 98,304 token ids. Each GPU holds 24,576 rows, and only the per-GPU (max, id) pair is gathered (`use_local_argmax_reduction`).
+   - Verification still uses the full vocabulary, so output is unchanged. Acceptance stayed at about 2.05 tokens per step.
+   - Gain: +9% single stream. 64k was as fast but accepted fewer drafts; 32k was slower.
+4. **`--max-num-seqs 16`** with CUDA graphs up to 64 tokens: +49% at 16 concurrent requests, no single-stream cost. Greedy chat outputs are not bit-identical to the 8-sequence setup, because different kernel shapes change rounding.
+
+| tok/s | Single | French | Code | Chat | 4 concurrent | 16 concurrent |
+| --- | --- | --- | --- | --- | --- | --- |
+| No P2P | 148 | | | | 356 | |
+| P2P + custom all-reduce | 169 | 143 | 160 | 145 | 421 | 586 |
+| **Final** | **185** | **151** | **177** | **152** | **446** | **875** |
+
+### Tried and rejected
+
+| Change | Result |
+| --- | --- |
+| FlashInfer PCIe IPC all-reduce (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`) | 140 tok/s (slower), output changes |
+| Forced 2-stage custom all-reduce | −2.5% single stream, +13% at 16 concurrent: a workload trade-off |
+| MTP=2 / MTP=4 | 162 / 142 tok/s (MTP=4 falls outside the CUDA graph sizes) |
+| Async scheduling off / depth 3 | no gain |
+| Other NCCL settings (LL, LL128, Ring, channels, P2P read, CUDA memcpy) | none beat the default with P2P |
+| Faster FP8 e4m3 software decode (Marlin-style shift ×256) | bit-exact, but the existing decode already runs at ~90% of memory bandwidth |
+| Corpus-ranked draft vocabulary | no better coverage than token-id order |
+| `nvidia-smi -lmc` (memory clock lock) | the GeForce driver keeps the reduced P2-state memory clock under CUDA |
+
+### Where the time goes (profile after tuning)
+
+The GPU is 95% busy, so launch gaps are not the problem. Remaining shares: all-reduce about 21%, gated-delta layers about 12%, MoE experts and the other quantized layers about 8% each. Decode uses only about 25% of memory bandwidth, so it is latency-bound. See [`results/profile.txt`](results/profile.txt).
+
+## Repository layout
+
+```
+host/          P2P guard, safety config, verification and latency scripts
+driver/        dkms.conf for the aikitoria P2P branch
+vllm/patches/  sm86 (Ampere) port, PCIe-P2P custom all-reduce, MTP draft argmax/vocab
+vllm/bench/    benchmark and sweep scripts (written for a Proxmox LXC setup; adapt paths)
+vllm/analysis/ NCCL microbenchmarks, FP8 decode tests, profile analysis
+results/       raw sweep outputs and the profile summary
+```
+
+The patches apply to Mistral's vLLM fork at commit `16916ca8d` (`v0.1.dev1+g16916ca8d`). Known quirk in `sm86.patch`: a duplicated `@functools.cache` in `vllm/utils/deep_gemm.py` drops caching from `mqa_logits_use_mx_scales` (harmless, slightly slower).
+
+## License
+
+Scripts and documentation: MIT (see [LICENSE](LICENSE)). The vLLM patches are derived from vLLM and are under Apache-2.0, like vLLM itself (see [vllm/patches/LICENSE](vllm/patches/LICENSE)). The NVIDIA driver, nvflash and vBIOS images are **not** included.

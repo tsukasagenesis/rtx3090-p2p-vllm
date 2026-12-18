@@ -1,0 +1,14 @@
+#!/bin/sh
+# Loads the nvidia module with P2P forced off unless every NVIDIA GPU advertises a >= 32GB
+# Resizable BAR1. Without large BAR1 the aikitoria P2P fork falls back to mailbox P2P, which
+# DMAs into host RAM on GA102 (host crash 2026-12-17). Called from /etc/modprobe.d/nvidia-p2p-guard.conf.
+safe=1
+for d in /sys/bus/pci/devices/*; do
+    [ "$(cat $d/vendor)" = 0x10de ] && [ "$(cat $d/class)" = 0x030000 ] || continue
+    /usr/bin/lspci -vv -s "${d##*/}" 2>/dev/null | grep -E 'BAR 1: current' | grep -q '32GB' || safe=0
+done
+if [ "$safe" = 1 ]; then
+    exec /sbin/modprobe --ignore-install nvidia "$@"
+fi
+/usr/bin/logger -t nvidia-p2p-guard "a GPU lacks 32GB ReBAR: loading nvidia with ForceP2P=0"
+exec /sbin/modprobe --ignore-install nvidia NVreg_RegistryDwords="ForceP2P=0" "$@"

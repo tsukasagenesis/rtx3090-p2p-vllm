@@ -1,0 +1,85 @@
+# Decode-step profile -- MEASURED 2026-12-18 (torch profiler, rank 0, 60 steps, single stream, MTP3, CUDA graphs,
+# NCCL_P2P_LEVEL=SYS + custom all-reduce over PCIe P2P). Production: 169 tok/s single, 421 tok/s at 4 concurrent.
+# The earlier code-reading estimate is kept in profile.txt.pre-profile-20261218.
+#
+# Findings:
+# - GPU busy 95% of the window: launch gaps are NOT the problem (CUDA graphs work). Time is in kernels.
+# - lm_head (vocab 262144 -> 65536 per rank x 3072 bf16 = 402 MB) runs 4x per step (verify + 3 MTP drafts),
+#   ~490 us each at ~820 GB/s, i.e. already at memory-bandwidth roofline; + logits AllGather ~92 us each.
+#   => ~2.3 ms per step (~13% + 3.6% of GPU time). Levers: draft-only reduced vocab (FR-Spec style), FP8/INT8 lm_head.
+# - custom all-reduce 20.7% of GPU time (avg 26.6 us incl. waiting for the slowest rank; p50 12 us).
+# - GDN (gated delta) layers: bf16 projections (ampere 64x64 + cutlass wmma) + recurrent kernel ~ 12%.
+# - MoE routed (humming W4A16) 7.8%, Marlin W8A16 7.6%, sparse-MQA/indexer attention only 2.4%,
+#   so the software FP8 decode is not a bottleneck.
+# - MTP=2 measured: 162 tok/s single vs 169 for MTP=3 (equal at 4 concurrent): keep MTP=3.
+#
+gpu annotations: []
+window 915.2 ms, GPU busy (merged) 865.2 ms = 95%, idle 5%; kernels 108956
+category                               ms  %busy   count  avg us
+cublas/cutlass gemm                 306.3   35.4   15451    19.8
+all-reduce (custom)                 179.1   20.7    6728    26.6
+norm / elementwise                   94.5   10.9   52099     1.8
+moe routed (humming W4A16)           67.2    7.8    3596    18.7
+marlin W8A16 gemm                    65.3    7.6    6148    10.6
+gdn / linear-attn                    58.8    6.8    3904    15.1
+nccl                                 31.5    3.6     232   135.7
+moe routing/topk/align               25.5    2.9    8006     3.2
+attention / indexer (triton)         21.1    2.4    4036     5.2
+other                                15.2    1.8    8756     1.7
+
+Top kernels:
+  179.1 ms  20.7% n=  6728 avg=  26.6us  void vllm::cross_device_reduce_1stage<__nv_bfloat16, 4>(vllm::RankData*, vllm::RankSignals
+  113.5 ms  13.1% n=   231 avg= 491.3us  void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_256x64_32x4_tn_align8>(cutlass_8
+   68.8 ms   8.0% n=  2024 avg=  34.0us  ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x5_tn
+   65.3 ms   7.6% n=  6148 avg=  10.6us  void marlin::Marlin<1125899906909960l, 2814749767172868l, 1125899906909960l, 2814749767106
+   52.7 ms   6.1% n=  1792 avg=  29.4us  fused_recurrent_gated_delta_rule_fwd_kernel
+   35.4 ms   4.1% n=  1792 avg=  19.7us  void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x2_tn_align8
+   34.5 ms   4.0% n=  1682 avg=  20.5us  void humming<MmaOpClass, Shape<0u, 1024u, 768u>, Shape<8u, 256u, 128u>, Shape<8u, 64u, 64u
+   31.5 ms   3.6% n=   232 avg= 135.7us  ncclDevKernel_AllGather_RING_LL(ncclDevKernelArgsStorage<4096ul>)
+   27.3 ms   3.2% n=  1624 avg=  16.8us  void humming<MmaOpClass, Shape<0u, 768u, 1024u>, Shape<8u, 256u, 64u>, Shape<8u, 64u, 64u>
+   23.5 ms   2.7% n=  1624 avg=  14.5us  ampere_sgemm_64x32_sliced1x4_tn
+   17.8 ms   2.1% n=  9338 avg=   1.9us  void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native:
+   15.7 ms   1.8% n=  4234 avg=   3.7us  _fused_wide_read_rms_norm_kernel
+   14.2 ms   1.6% n=  1624 avg=   8.8us  ampere_bf16_s16816gemm_bf16_64x64_ldg8_f2f_stages_64x5_tn
+   13.9 ms   1.6% n=  1624 avg=   8.5us  void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_64x64_32x6_tn_align8>(
+   13.4 ms   1.5% n=  9512 avg=   1.4us  void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:
+   11.4 ms   1.3% n=   504 avg=  22.5us  void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_128x2_tn_align2
+   11.0 ms   1.3% n=  1856 avg=   5.9us  void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_128x2_tn_align8
+    9.5 ms   1.1% n=   620 avg=  15.3us  _sparse_mqa_fp8_split_kernel
+    9.0 ms   1.0% n=  1798 avg=   5.0us  moe_fused_mul_sum_kernel
+    6.7 ms   0.8% n=  1798 avg=   3.7us  void vllm::moe::moe_align_block_size_kernel<int>(int const*, int*, int*, int*, int*, int, 
+    5.8 ms   0.7% n=  1990 avg=   2.9us  void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::Tenso
+    5.7 ms   0.7% n=  1798 avg=   3.2us  _sigmoid_bias_topk_kernel
+
+main stream 16: kernels 108956, streams {16: 108956}
+gaps <50us: n=92484 total 20.7 ms (avg 0.2 us); gaps >=50us: n=126 total 31.2 ms
+largest gaps (us): [527.4228515625, 554.4306640625, 600.703125, 701.533203125, 708.09375, 806.173828125, 1409.373046875, 1526.7802734375, 3505.11328125, 8698.8916015625]
+big     n=231 grid/block=[(((8, 32, 4), (128, 1, 1)), 231)] dur p10/p50/p90=488/490/498us
+gather  n=232 grid/block=[(((2, 1, 1), (288, 1, 1)), 232)] dur p10/p50/p90=87/92/273us
+b64     n=2088 grid/block=[(((72, 1, 1), (128, 1, 1)), 1792), (((48, 1, 1), (128, 1, 1)), 238), (((12, 1, 1), (128, 1, 1)), 58)] dur p10/p50/p90=9/37/37us
+sgemm   n=1624 grid/block=[(((8, 1, 8), (256, 1, 1)), 1624)] dur p10/p50/p90=14/15/15us
+ar      n=6728 grid/block=[(((3, 1, 1), (512, 1, 1)), 4312), (((1, 1, 1), (512, 1, 1)), 2204), (((24, 1, 1), (512, 1, 1)), 150)] dur p10/p50/p90=7/12/13us
+---
+      6.6us void vllm::cross_device_reduce_1stage<__nv_bfloat16, 4>(vllm::RankData*, vllm::R
+      1.3us void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c1
+      2.3us std::enable_if<(((8)>(0)))&&vllm::_typeConvert<c10::BFloat16>::exists, void>::ty
+    488.2us void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_256x64_32x4_tn_align8>
+     11.0us void cublasLt::splitKreduce_kernel<32, 16, int, float, float, float, float, fals
+     93.4us ncclDevKernel_AllGather_RING_LL(ncclDevKernelArgsStorage<4096ul>)
+      2.0us _argmax_partial
+---
+      6.5us void vllm::cross_device_reduce_1stage<__nv_bfloat16, 4>(vllm::RankData*, vllm::R
+      1.3us void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c1
+      2.3us std::enable_if<(((8)>(0)))&&vllm::_typeConvert<c10::BFloat16>::exists, void>::ty
+    489.0us void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_256x64_32x4_tn_align8>
+     11.0us void cublasLt::splitKreduce_kernel<32, 16, int, float, float, float, float, fals
+     95.5us ncclDevKernel_AllGather_RING_LL(ncclDevKernelArgsStorage<4096ul>)
+      2.1us _argmax_partial
+---
+      3.2us _fused_wide_read_rms_norm_kernel
+      2.1us memcpy32_post
+      1.9us void at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, lo
+    496.9us void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_256x64_32x4_tn_align8>
+     12.5us void cublasLt::splitKreduce_kernel<32, 16, int, float, float, float, float, fals
+    271.8us ncclDevKernel_AllGather_RING_LL(ncclDevKernelArgsStorage<4096ul>)
+     10.2us void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<a
