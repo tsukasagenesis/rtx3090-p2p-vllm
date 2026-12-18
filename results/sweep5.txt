@@ -1,0 +1,5 @@
+noP2P_all_tuning: single [decode 154.8 decode 154.7 bb3e0a16 ] multi [fr=138.1 code=154.4 chat=147.5 md5=6325acb9] conc [N=4 aggregate=318.4 N=8 aggregate=507.6 N=16 aggregate=783.4 ] acc=1.98 pos=0.578, 0.282, 0.124,   {Using local argmax reduction}
+noP2P_old_serve: single [decode 145.2 decode 145.2 bb3e0a16 ] multi [fr=114.4 code=150.0 chat=129.1 md5=4f16231a] conc [N=4 aggregate=337.1 N=8 aggregate=458.3 N=16 aggregate=459.4 ] acc=1.99 pos=0.583, 0.279, 0.125,   {}
+DONE
+P2P_production: single [decode 184.8 decode 184.6 bb3e0a16 ] multi [fr=150.9 code=176.8 chat=151.8 md5=b314ea55] conc [N=4 aggregate=441.0 N=8 aggregate=667.9 N=16 aggregate=885.3 ] acc=1.99 pos=0.586, 0.288, 0.112,   {Using local argmax reduction}
+DONE

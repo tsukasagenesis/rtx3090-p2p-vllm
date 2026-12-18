@@ -111,6 +111,19 @@ All measurements are greedy (`temperature=0`, `ignore_eos`); output hashes were 
 | Corpus-ranked draft vocabulary | no better coverage than token-id order |
 | `nvidia-smi -lmc` (memory clock lock) | the GeForce driver keeps the reduced P2-state memory clock under CUDA |
 
+### What the vBIOS flash is worth
+
+Measured by reloading the driver with `ForceP2P=0`, which is what the guard does on cards without ReBAR, with the same software settings ([`results/sweep5.txt`](results/sweep5.txt)). With P2P off, the custom all-reduce patch falls back to NCCL by itself.
+
+| tok/s | Single | French | Code | Chat | 4 concurrent | 8 concurrent | 16 concurrent |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| No P2P, original settings | 145 | 114 | 150 | 129 | 337 | 458 | 459 |
+| No P2P, all software tuning | 155 | 138 | 154 | 148 | 318 | 508 | 783 |
+| **P2P (flashed), all software tuning** | **185** | **151** | **177** | **152** | **441** | **668** | **885** |
+| Gain from the flash | +19% | +9% | +15% | +3% | +39% | +32% | +13% |
+
+Without the flash, the software changes alone still help, mostly at high concurrency (`--max-num-seqs 16` and the reduced draft vocabulary). P2P speeds up the ~101 all-reduces per token, which matters most for a single stream and moderate concurrency.
+
 ### Where the time goes (profile after tuning)
 
 The GPU is 95% busy, so launch gaps are not the problem. Remaining shares: all-reduce about 21%, gated-delta layers about 12%, MoE experts and the other quantized layers about 8% each. Decode uses only about 25% of memory bandwidth, so it is latency-bound. See [`results/profile.txt`](results/profile.txt).
